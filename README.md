@@ -2,7 +2,7 @@
 
 lanears talks with people through the AVB network in your home or office.
 It runs on one Linux computer with an NVIDIA GPU and uses the AVB and Milan
-endpoints already on the network as its rooms. Say "Okay Nabu" near any
+endpoints already on the network as its rooms. Say "Avery" near any
 endpoint that has a mic and a speaker, ask something, and lanears answers
 through that speaker. It holds a conversation in every room at once, up to
 four. Speech recognition, the conversation model and the voice all run on
@@ -21,9 +21,15 @@ For each room it runs:
 
 - Nemotron Speech Streaming 0.6B, which turns speech into text as you talk
 - Silero VAD and Smart Turn v3.2, which tell when you've finished speaking
-- the "Okay Nabu" wake word (ESPHome's microWakeWord model)
-- Qwen3-4B, a small language model that writes the answers
+- a wake word model for its name, which lanears trains itself, and the
+  "Okay Nabu" wake word (ESPHome's microWakeWord model)
+- Qwen4-35B-A3B, the language model that writes the answers, in
+  llama.cpp's llama-server. On a computer with less than a 16 GB GPU or
+  32 GB of memory, the smaller Qwen3-4B writes them instead.
 - Kyutai TTS 1.6B, the voice that speaks them
+- a small model, all-MiniLM-L6-v2 fine-tuned for lanears, which tells a
+  question from a request so the short acknowledgement before a slow
+  answer fits it
 - echo cancelling, for endpoints that don't cancel their own echo
 
 ## Requirements
@@ -34,10 +40,14 @@ The computer:
   Debian 13, Fedora 40, Arch Linux, or newer
 - An NVIDIA GPU from the RTX 30 series (Ampere, compute capability 8.0)
   or newer, with NVIDIA's driver 580 or newer. RTX 20-series cards aren't
-  supported. With four rooms lanears takes up to 11.8 GB of GPU memory,
-  so a 16 GB card is the safe choice, and 12 GB is the least.
-- About 12 GB of disk in your home folder for the models and NVIDIA's
-  libraries, which lanears downloads the first time it starts
+  supported. With a 16 GB card and 32 GB of memory, lanears answers with
+  Qwen4-35B-A3B: with four rooms it takes up to 13.3 GB of GPU memory,
+  and the computer's memory caches the rest of the model, about 28 GB,
+  as it's used. With less, it answers with Qwen3-4B and takes up to
+  11.8 GB of GPU memory, and 12 GB is the least.
+- About 44 GB of disk in your home folder for the models and NVIDIA's
+  libraries, which lanears downloads the first time it starts (11 GB
+  where Qwen3-4B answers)
 - An internet connection for that first start
 - A desktop session: lanears runs in it, as avb-endpointd does. On a
   computer nobody sits at, set the desktop to log in automatically.
@@ -81,14 +91,16 @@ lanears setup
 
 `lanears setup`:
 
-1. checks the GPU and its driver;
+1. checks the GPU and its driver, and picks the language model:
+   Qwen4-35B-A3B, or Qwen3-4B on a smaller computer;
 2. starts avb-endpointd on the AVB port, which starts gptpd there. The
    port is the one avb-endpointd already runs on, or else the only wired
    port with a link. With several, name one: `lanears setup --interface
    enp5s0`;
 3. writes your settings file, `~/.config/lanears/lanearsd.toml`, with
    that port;
-4. downloads the models and NVIDIA's libraries, about 11 GB, into
+4. downloads the models and NVIDIA's libraries, about 44 GB (11 GB with
+   Qwen3-4B), into
    `~/.local/share/lanears`, checking every file and resuming a download
    that breaks off;
 5. loads every model on the GPU once, to check them;
@@ -101,9 +113,24 @@ and `lanears status` shows how far it's got.
 
 ## Talking to lanears
 
-- Say "Okay Nabu" near an endpoint's mic, then your question. If you say
-  the wake word on its own, a short rising sound tells you lanears is
-  listening.
+- Start with its name, "Avery", then your question: "Avery, what time is
+  it?" The name has to come first, after a pause; "Hey Avery" works too.
+  "Okay Nabu" always wakes it as well. If you say the name on its own, a
+  short rising sound tells you lanears is listening.
+- To give it another name, say "your name is Sam now". From then on "Sam"
+  wakes it, and "what's your name" tells you the name it has.
+- lanears learns to hear a new name in a few minutes. While nobody is
+  talking, its voice says the name and other speech in 112 voices, and a
+  small wake word model learns from them. Until that model is ready, the
+  name wakes lanears through the speech-to-text words, a moment later.
+- It keeps learning from the rooms. When you said the name and lanears
+  answered without being stopped, it keeps the sound features of the name.
+  When the model wakes it and no name was said, it keeps that moment too,
+  with up to an hour of other sound, as examples of what isn't the name.
+  These are numbers the wake word model reads, not audio. They
+  stay in `~/.local/share/lanears/wake`, a folder for each name, so going
+  back to an old name needs no new training. `room_speech = false` under
+  `[wake_training]` turns this off.
 - Answers are kept to two sentences.
 - After an answer you have 20 seconds to reply without the wake word.
 - Talk over lanears to stop it.
@@ -121,8 +148,11 @@ Live answers are off at first. With them on, lanears looks things up on
 the web when a question needs live facts, such as the weather, games,
 schedules or the news. They go through Claude, so they need the `claude`
 command (Claude Code) installed and signed in to your own Claude account,
-under its terms. `lanears setup` turns them on when it finds `claude`
-signed in. To turn them on later, add this to
+under its terms. Lookups count toward your Claude plan's usage, not an API
+bill: lanears leaves `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` out of
+the `claude` it starts, unless you set `api_key = true` under `[lookup]`.
+`lanears setup` turns them on when it finds `claude` signed in to a Claude
+account. To turn them on later, add this to
 `~/.config/lanears/lanearsd.toml` and restart lanears:
 
 ```toml
@@ -150,9 +180,15 @@ their defaults and what each does. After a change, restart lanears:
 systemctl --user restart lanears
 ```
 
-You can choose the AVB port, name rooms, fix a room to an endpoint, leave
-an endpoint out, set a room's echo cancelling, and change the time to reply
-without the wake word and how long answers are.
+You can choose the AVB port and lanears' voice, name rooms, fix a room to
+an endpoint, leave an endpoint out, set a room's echo cancelling, and change
+the time to reply without the wake word and how long answers are. The voice
+is one line naming one of ten, such as `voice = "jordan"`: alex, avery
+(the default), charlie, jamie, jordan, morgan, parker, riley, robin or
+taylor. You can also ask lanears: "use Jordan's voice" changes it from the
+next sentence and writes that line for you, and "what voices do you have"
+lists them. Its name is the line `name = "Avery"`, one word, which a
+spoken new name writes too.
 
 ## Echo cancelling
 
@@ -229,18 +265,20 @@ The models lanears downloads keep their own licences:
 | Model | Licence |
 |---|---|
 | Nemotron Speech Streaming EN 0.6B (NVIDIA) | NVIDIA Open Model License |
-| Qwen3-4B (Alibaba Cloud's Qwen team) | Apache-2.0 |
-| Kyutai TTS 1.6B and its voice (Kyutai) | CC-BY-4.0 |
+| Qwen4-35B-A3B and Qwen3-4B (Alibaba Cloud's Qwen team) | Apache-2.0 |
+| Kyutai TTS 1.6B and its voices (Kyutai; Alba MacKenna; the VCTK corpus) | CC-BY-4.0, and CC0 for Jordan |
 | Silero VAD | MIT |
 | Smart Turn v3.2 (Daily) | BSD-2-Clause |
 | okay_nabu (ESPHome's microWakeWord) | Apache-2.0 |
+| openWakeWord 0.5.1's feature models (David Scripka; Google's speech embedding) | Apache-2.0 |
+| all-MiniLM-L6-v2 fine-tuned by Scramble Tools, for the acknowledgement | PolyForm Noncommercial 1.0.0; its base model, config and tokenizer Apache-2.0 |
 
 NVIDIA's libraries, which lanears also downloads, come under NVIDIA's
 licences for them: the [CUDA Toolkit EULA](https://docs.nvidia.com/cuda/eula/)
 and the [cuDNN licence](https://docs.nvidia.com/deeplearning/cudnn/latest/reference/eula.html).
 `MODELS.md` gives the credits the models' licences ask for. lanears
-includes other third-party software, listed in `THIRD-PARTY-LICENSES.txt`
-with its licences. Once lanears is installed, all of these are in
-`/usr/share/licenses/lanears`.
+includes llama.cpp's llama-server (MIT) and other third-party software,
+listed in `THIRD-PARTY-LICENSES.txt` with its licences. Once lanears is
+installed, all of these are in `/usr/share/licenses/lanears`.
 
 Required Notice: Copyright (c) 2026 Scramble Tools (https://github.com/scrambletools)
