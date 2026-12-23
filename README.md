@@ -32,6 +32,217 @@ For each room it runs:
   answer fits it
 - echo cancelling, for endpoints that don't cancel their own echo
 
+### The whole system
+
+Every room is an endpoint with a mic and a speaker, and its audio crosses
+the AVB switch as AVTP streams. On the LANears computer, gptpd keeps the
+network's gPTP clock and avb-endpointd sends and receives the streams,
+handing each room's audio to lanearsd through a pair of shared rings.
+lanearsd keeps a conversation going in every room at once: speech to text
+and the voice each run all the rooms in one batch on the GPU, and the
+talker keeps a slot for each room's conversation.
+
+```mermaid
+flowchart TB
+    subgraph rooms["Rooms: up to four endpoints"]
+        r1["Kitchen<br/>mic and speaker"]
+        r2["Office<br/>mic and speaker"]
+        r3["Bedroom<br/>mic and speaker"]
+    end
+    sw["AVB switch<br/>stream reservations and gPTP"]
+    subgraph pc["The LANears computer: Linux and an NVIDIA GPU"]
+        gptpd["gptpd<br/>keeps the gPTP clock"]
+        ep["avb-endpointd<br/>binds each room's streams,<br/>sends and receives AVTP audio"]
+        cmd["lanears command<br/>setup, status, rooms"]
+        subgraph daemon["lanearsd"]
+            rc["A conversation loop per room<br/>wake words, end of turn,<br/>acknowledgements, barge-in"]
+            stt["Nemotron speech to text<br/>all rooms in one batch"]
+            talker["Qwen talker<br/>a slot per room"]
+            tts["Kyutai TTS voice<br/>all rooms in one batch"]
+        end
+        notes[("Notes<br/>memory.txt")]
+    end
+    cloud["Claude, through the claude command<br/>live answers, off at first"]
+
+    r1 <-- "48 kHz AVTP streams:<br/>mic in, voice out" --> sw
+    r2 <--> sw
+    r3 <--> sw
+    sw -. "gPTP" .- gptpd
+    sw <--> ep
+    gptpd -. "time" .- ep
+    ep -- "mic audio,<br/>a ring per room" --> rc
+    rc <--> stt
+    rc -- "the turn's words" --> talker
+    talker -- "the answer" --> tts
+    tts -- "voice,<br/>a ring per room" --> ep
+    talker <--> notes
+    talker <-. "lookups" .-> cloud
+    cmd -. "control socket" .-> rc
+```
+
+### From the mic to the answer
+
+A room's mic audio has LANears' own voice taken out, by the endpoint or by
+LANears, and is then heard three ways at once: Nemotron writes the words,
+Silero VAD marks speech, and the wake word models listen for the name.
+Once a turn is over, two things start together. The ack-kind model picks
+a short acknowledgement that waits for its moment, and the turn's words go
+to Qwen, or to a lookup when live answers are on and the question needs
+live facts.
+
+```mermaid
+flowchart TB
+    mic["Endpoint mic: an ESP32 board or any<br/>AVB or Milan endpoint"]
+    net["AVTP stream through the AVB switch<br/>48 kHz, gPTP time stamps"]
+    ring["avb-endpointd: the room's input ring"]
+    down["The mic channel, 48 kHz to 16 kHz"]
+    own{"Does the endpoint cancel<br/>its own echo?"}
+    aec3["WebRTC AEC3 takes out LANears' voice,<br/>matched to what was sent by gPTP time"]
+    clean["The room's clean 16 kHz mic"]
+    mic --> net --> ring --> down --> own
+    own -- yes --> clean
+    own -- no --> aec3 --> clean
+
+    nemo["Nemotron Speech Streaming 0.6B on the GPU,<br/>all rooms in one batch: words as they're said"]
+    vad["Silero VAD<br/>when speech starts and stops"]
+    ww["Wake words: 'Okay Nabu' (microWakeWord)<br/>and the name's own model, which LANears<br/>trains on renders of the name"]
+    tw["The name said first in the words<br/>'Avery, what time is it?'"]
+    clean --> nemo
+    clean --> vad
+    clean --> ww
+    nemo --> tw
+
+    follow["The 20 s after an answer"]
+    listen["Listening to the turn"]
+    ww -- "heard" --> listen
+    tw -- "heard" --> listen
+    follow -- "no name needed" --> listen
+    vad -- "speech starts and stops" --> listen
+
+    smart["When they pause: Smart Turn v3.2 checks at<br/>0.1, 0.22 and 0.82 s of quiet; 1.2 s ends the<br/>turn anyway, 2 s if the words hang"]
+    quiet{"Is the turn over?"}
+    spec["After 64 ms of quiet, Qwen starts early<br/>on the words so far, taken back if they go on"]
+    listen --> smart --> quiet
+    listen -.-> spec
+    quiet -- "not yet" --> listen
+    words["The turn's words, once Nemotron has heard<br/>the end (up to 0.5 s more)"]
+    quiet -- "over" --> words
+    stage2["After a wake word, the words must hold it,<br/>or Qwen judges whether they were meant for it"]
+    s2{"Was it for LANears?"}
+    words --> stage2 --> s2
+    gone["No turn: back to waiting for the name"]
+    turn["The turn"]
+    s2 -- no --> gone
+    s2 -- "yes, or a follow-up" --> turn
+
+    kind["Ack-kind model: all-MiniLM-L6-v2 fine-tuned,<br/>a question, a request or anything else"]
+    pick["An acknowledgement of that kind: a sound like<br/>'Mm-hm.' 8 times in 10, else a few words,<br/>rendered at start in the room's voice"]
+    wait["Waiting for 1 s after the person stopped"]
+    began{"Has the answer's<br/>audio started?"}
+    again{"Did they start<br/>speaking again?"}
+    due{"Is it 1 s yet?"}
+    skip["Not said"]
+    played["Played, then 0.2 s of quiet,<br/>with the answer queued behind it"]
+    turn --> kind --> pick --> wait --> began
+    began -- yes --> skip
+    began -- no --> again
+    again -- yes --> skip
+    again -- no --> due
+    due -- "not yet" --> wait
+    due -- yes --> played
+
+    set{"A request with<br/>a set answer?"}
+    line["A set line, no model needed: a goodbye,<br/>'what did you say?', a new voice or name,<br/>'what do you remember?'"]
+    live{"Live answers on,<br/>and live facts needed?"}
+    qwen["Qwen4-35B-A3B in llama-server, or Qwen3-4B on a<br/>smaller computer: the prompt, the clock, matching<br/>notes and the room's conversation so far"]
+    wrote{"What did Qwen write?"}
+    answer["The answer, on to the voice"]
+    notes[("Notes: memory.txt")]
+    lookup["The room's lookup thread: a warm, headless<br/>Claude session allowed only web search, for<br/>the weather, news, scores and such"]
+    looking["A 'looking' line at once,<br/>'still looking' after 5 s"]
+    notfound["After 20 s with nothing:<br/>it says it couldn't find out"]
+    turn --> set
+    set -- yes --> line
+    set -- no --> live
+    live -- yes --> lookup
+    live -- no --> qwen
+    spec -.-> qwen
+    qwen --> wrote
+    wrote -- "an answer" --> answer
+    wrote -- "REMEMBER or FORGET" --> notes
+    notes -. "matching notes" .-> qwen
+    wrote -- "LOOK UP" --> lookup
+    lookup --> looking
+    lookup -- "what it found" --> qwen
+    lookup --> notfound
+```
+
+### From the answer to the speaker
+
+Qwen's answer goes to the voice a sentence at a time, so the first
+sentence plays while the rest is still being written. A fact Claude found
+comes back through Qwen, which answers with it. Every room's voice is
+rendered in one batch, queued behind the acknowledgement, and written to
+avb-endpointd's output ring, with a copy kept for the room's echo
+canceller.
+
+```mermaid
+flowchart TB
+    found["What Claude found"]
+    redo["Qwen answers with it: the answer is held<br/>whole, and the fact is said if it's left out"]
+    qwen["Qwen's answer, as it's written"]
+    pieces["Cut into pieces at sentence ends"]
+    checks["Checks: two sentences at most, a line copied from<br/>the prompt's examples cut, an offer of more help cut,<br/>an answer about the person dropped if it makes<br/>something up"]
+    found --> redo --> pieces
+    qwen --> pieces --> checks
+
+    lines["Set lines: farewells, 'looking', 'still looking',<br/>a note kept, a new voice or name"]
+    early{"Was it started before<br/>the turn was over?"}
+    held["Held"]
+    dropped["Thrown away"]
+    say["To the voice, piece by piece"]
+    checks --> early
+    early -- no --> say
+    early -- yes --> held
+    held -- "the turn is confirmed" --> say
+    held -- "they went on talking" --> dropped
+    lines --> say
+
+    kyutai["Kyutai TTS 1.6B on the GPU, all rooms in one<br/>batch, in the room's voice, at 24 kHz"]
+    train["While every room is quiet: the name in<br/>112 voices, for wake word training"]
+    trim["The quiet before the first word trimmed"]
+    up["24 kHz to 48 kHz, as frames<br/>for the endpoint's channels"]
+    queue["The room's queue"]
+    ack["The acknowledgement clip, at its time"]
+    cues["The wake and close cues"]
+    say --> kyutai --> trim --> up --> queue
+    kyutai -.-> train
+    ack --> queue
+    cues --> queue
+
+    level["Full level, or 15 dB down while<br/>someone talks over it"]
+    barge["Talked over for 0.5 s: the queue is cleared,<br/>Qwen stops, and what they said is the next turn"]
+    outring["avb-endpointd's output ring"]
+    ref["A copy for the echo canceller, by gPTP time,<br/>where LANears cancels the room's echo"]
+    avtp["AVTP stream through the AVB switch,<br/>played at its gPTP presentation time"]
+    spk["Endpoint speaker"]
+    mic["Endpoint mic"]
+    queue --> level
+    level -.-> barge
+    level --> outring --> avtp --> spk
+    level --> ref
+    spk -. "the mic hears it" .-> mic
+    ref -. "taken back out of the mic" .-> mic
+
+    after["The answer has played out"]
+    follow["20 s to reply without the name"]
+    idle["Waiting for the name again"]
+    next["The next turn"]
+    spk --> after --> follow
+    follow -- "nothing said" --> idle
+    follow -- "a reply" --> next
+```
+
 ## Requirements
 
 The computer:
